@@ -1,0 +1,35 @@
+# Included once per access port: access_port.key is the port name, access_port.value.vlan its VLAN.
+- name: Read the operational state (EOS and NX-OS)
+  ansible.netcommon.cli_command:
+    command: "{{ item.value }}"
+  loop: "{{ state_commands[platform] | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: cli_state
+  when: "'cumulus' not in group_names"
+
+- name: Read the operational state (Cumulus)
+  ansible.builtin.command: "{{ item.value }}"
+  loop: "{{ state_commands[platform] | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: nvue_state
+  changed_when: false
+  failed_when: false
+  when: "'cumulus' in group_names"
+
+- name: Check it against the model
+  ansible.builtin.set_fact:
+    verdict: "{{ platform | check_port(raw_state, access_port.key, access_port.value.vlan) }}"
+  vars:
+    state_results: "{{ (cli_state if 'cumulus' not in group_names else nvue_state).results }}"
+    raw_state: "{{ dict(state_commands[platform].keys() | zip(state_results | map(attribute='stdout'))) }}"
+
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ inventory_hostname }} {{ access_port.key }}: {{ 'ok' if verdict.problems | length == 0 else 'PROBLEM' }} {{ verdict.info }} {{ verdict.problems }}"
+
+- name: Assert the port is in the state the model says
+  ansible.builtin.assert:
+    that: verdict.problems | length == 0
+    fail_msg: "{{ inventory_hostname }} {{ access_port.key }}: {{ verdict.problems | join('; ') }}"

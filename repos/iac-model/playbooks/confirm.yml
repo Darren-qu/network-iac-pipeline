@@ -1,0 +1,62 @@
+# Keep an armed change and save it. Imported last by apply.yml, after the re-collect and every check;
+# only devices that were armed in this run (armed=true) are confirmed.
+- name: Confirm the armed change, then save
+  hosts: eos,nxos,cumulus,ios
+  gather_facts: false
+  tasks:
+    - name: Nothing armed on this device in this run
+      ansible.builtin.meta: end_host
+      when: not (armed | default(false))
+
+    - name: Confirm (EOS) - commit the session, save
+      arista.eos.eos_command:
+        commands:
+          - "configure session {{ change_tag }} commit"
+          - "copy running-config startup-config"
+      when: "'eos' in group_names"
+
+    # The re-collect after this play reads the running config only. Whether the save took is read back here:
+    # 'show running-config diffs' is empty when the startup config is the running one. A save that did not take
+    # leaves the change committed but unsaved, and a reload would lose it.
+    - name: Startup config is the running config (EOS)
+      ansible.netcommon.cli_command:
+        command: show running-config diffs
+      register: eos_saved
+      when: "'eos' in group_names"
+
+    - name: Fail if the save did not take (EOS)
+      ansible.builtin.assert:
+        that: eos_saved.stdout | trim | length == 0
+        fail_msg: >-
+          SAVE NOT CONFIRMED on {{ inventory_hostname }}: the change is committed and passed every check, but the
+          startup config is not the running one after the save. A reload would lose the change. On the switch:
+          'show running-config diffs', then 'copy running-config startup-config' if the difference is only this
+          change. The switch said: {{ eos_saved.stdout | truncate(300) }}
+        quiet: true
+      when: "'eos' in group_names"
+
+    - name: Confirm (NX-OS) - remove the scheduled rollback and its checkpoint, save
+      cisco.nxos.nxos_command:
+        commands:
+          - "configure terminal"
+          - "no scheduler schedule name {{ change_tag }}"
+          - "no scheduler job name {{ change_tag }}"
+          - "end"
+          - "no checkpoint {{ change_tag }}"
+          - "copy running-config startup-config"
+      when: "'nxos' in group_names"
+
+    - name: Confirm (Cumulus) - confirm the apply, save
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - nv config apply --confirm-yes
+        - nv config save
+      changed_when: true
+      when: "'cumulus' in group_names"
+
+    - name: Confirm (IOS) - configure confirm, save
+      cisco.ios.ios_command:
+        commands:
+          - configure confirm
+          - write memory
+      when: "'ios' in group_names"

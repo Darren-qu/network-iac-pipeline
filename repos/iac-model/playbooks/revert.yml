@@ -1,0 +1,68 @@
+# Undo an armed change at once, instead of waiting for the device's own timer. Run by the deploy workflow
+# when apply.yml failed:  ansible-playbook playbooks/revert.yml --limit <devices> -e change_id=<the same id>
+# Safe to run when nothing is armed: each device answers "nothing pending" and is left as it is.
+- name: Revert an armed change now
+  hosts: eos,nxos,cumulus,ios
+  gather_facts: false
+  vars:
+    change_tag: "iac-{{ change_id }}"
+  tasks:
+    - name: Refuse to run without the change id
+      ansible.builtin.assert:
+        that: change_id is defined and (change_id | string | length) > 0
+        fail_msg: "revert.yml needs -e change_id=<the id apply.yml used>."
+        quiet: true
+
+    - name: Device host key (before any login)
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../tasks/host_key_check.yml"
+
+    - name: Load device credentials (only playbooks that log in do this)
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../secrets/{{ platform }}.yml"
+
+    - name: Revert now (EOS) - abort the session (rolls back a commit with a timer)
+      arista.eos.eos_command:
+        commands:
+          - "configure session {{ change_tag }} abort"
+      register: eos_revert
+      failed_when: false
+      when: "'eos' in group_names"
+
+    - name: Is this run's checkpoint there (NX-OS)
+      ansible.netcommon.cli_command:
+        command: "show checkpoint summary | include {{ change_tag }}"
+      register: nxos_checkpoint
+      when: "'nxos' in group_names"
+
+    - name: Revert now (NX-OS) - roll back to the checkpoint, remove schedule, job and checkpoint
+      cisco.nxos.nxos_command:
+        commands:
+          - "rollback running-config checkpoint {{ change_tag }}"
+          - "configure terminal"
+          - "no scheduler schedule name {{ change_tag }}"
+          - "no scheduler job name {{ change_tag }}"
+          - "end"
+          - "no checkpoint {{ change_tag }}"
+      when: "'nxos' in group_names and change_tag in nxos_checkpoint.stdout"
+
+    - name: Revert now (Cumulus) - roll back the unconfirmed apply
+      ansible.builtin.command: nv config apply --confirm-no
+      register: cumulus_revert
+      changed_when: cumulus_revert.rc == 0
+      failed_when: false
+      when: "'cumulus' in group_names"
+
+    # --confirm-no reverts the applied config, but the change stays in NVUE's pending config, where the next
+    # nv config apply would send it again (seen on the lab: a reverted test line came back an hour later).
+    - name: Discard the reverted change from NVUE's pending config
+      ansible.builtin.command: nv config detach
+      changed_when: true
+      when: "'cumulus' in group_names"
+
+    - name: Revert now (IOS)
+      cisco.ios.ios_command:
+        commands:
+          - configure revert now
+      register: ios_revert
+      failed_when: false
+      when: "'ios' in group_names"

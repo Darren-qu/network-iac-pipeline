@@ -1,0 +1,13 @@
+- name: Diff against the current backups
+  ansible.builtin.import_playbook: diff.yml
+
+- name: Convergence gate - fail if anything is missing or extra
+  hosts: eos,nxos,cumulus,ios
+  gather_facts: false
+  tasks:
+    - name: Assert zero drift
+      ansible.builtin.assert:
+        that:
+          - missing | length == 0
+          - extra | length == 0
+        fail_msg: "Not converged: missing={{ missing }} extra={{ extra }}"

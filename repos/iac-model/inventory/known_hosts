@@ -1,0 +1,2 @@
+# Trusted SSH host keys of the managed devices (scripts/45-host-keys.sh prints them for checking on the console).
+# A new or changed key is a reviewed PR, never an automatic accept.

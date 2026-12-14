@@ -1,0 +1,38 @@
+- name: Collect running config (read-only)
+  hosts: eos,nxos,cumulus,ios
+  gather_facts: false
+  vars:
+    backup_dir: "{{ lookup('env', 'IAC_BACKUP_DIR') | default(lookup('env', 'HOME') ~ '/iac/backups', true) }}"
+    # NX-OS headers that change on every collection. Stripped so the backups' git history stays stable.
+    volatile_headers: '(?m)^!((Time|Running configuration last done at):|No configuration change since last restart).*\n'
+  tasks:
+    - name: Refuse to run without the vault key
+      ansible.builtin.assert:
+        that: lookup('env', 'ANSIBLE_VAULT_PASSWORD_FILE') | length > 0
+        fail_msg: "This playbook logs in to devices. Set ANSIBLE_VAULT_PASSWORD_FILE (runner and key holder only)."
+
+    - name: Device host key (before any login)
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../tasks/host_key_check.yml"
+
+    - name: Load device credentials (only playbooks that log in do this)
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../secrets/{{ platform }}.yml"
+
+    - name: EOS / NX-OS - show running-config
+      ansible.netcommon.cli_command:
+        command: show running-config
+      register: netos
+      when: "'cumulus' not in group_names"
+
+    - name: Cumulus - NVUE applied config as commands
+      ansible.builtin.command: nv config show -o commands
+      register: nvue
+      changed_when: false
+      when: "'cumulus' in group_names"
+
+    - name: Write backup file
+      ansible.builtin.copy:
+        content: "{{ (nvue.stdout if 'cumulus' in group_names else netos.stdout) | regex_replace(volatile_headers, '') }}\n"
+        dest: "{{ backup_dir }}/{{ inventory_hostname }}"
+        mode: "0600"
+      delegate_to: localhost

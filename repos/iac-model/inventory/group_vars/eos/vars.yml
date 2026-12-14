@@ -1,0 +1,16 @@
+ansible_network_os: arista.eos.eos
+ansible_connection: ansible.netcommon.network_cli
+ansible_network_cli_ssh_type: paramiko
+ansible_become: true
+ansible_become_method: enable
+platform: eos
+# VRF of the management interface, which NTP uses. "default" renders plain "ntp server <ip>".
+mgmt_vrf: __EOS_MGMT_VRF__
+# The model owns exactly these lines, nothing else on the switch: ntp server lines only.
+owned_regex: '^ntp server '
+owned_contexts: []
+singleton_regex: ''
+block_regex: ''
+negate_regex: '^'
+negate_with: 'no '
+remediation_footer: []

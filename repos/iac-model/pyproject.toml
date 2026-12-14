@@ -1,0 +1,20 @@
+[project]
+name = "model"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "ansible>=14.4.0",
+    "pytz>=2026.5",
+]
+
+[dependency-groups]
+# paramiko 5 has no SHA-1 SSH; IOSvL2 (SW01) can only do SHA-1 kex + ssh-rsa.
+modern = ["paramiko>=5.0.0"]
+legacy-ssh = ["paramiko>=4,<5"]
+dev = [
+    "ansible-lint>=26.9.0",
+]
+
+[tool.uv]
+default-groups = ["dev", "modern"]
+conflicts = [[{ group = "modern" }, { group = "legacy-ssh" }]]

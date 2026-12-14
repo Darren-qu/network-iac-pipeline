@@ -1,0 +1,268 @@
+name: deploy
+on:
+  workflow_dispatch:
+    inputs:
+      limit:
+        description: "Devices: a name (leaf01), several (leaf01,leaf02), a group (eos, a NetBox role), or all"
+        required: true
+        default: ""
+        type: string
+      allow_removals:
+        description: "Allow the plan to remove lines from devices"
+        required: true
+        default: false
+        type: boolean
+      rollback_to:
+        description: "Empty = deploy the model. previous = each device's config before its last deploy. Or an iac-backups commit id."
+        required: false
+        default: ""
+        type: string
+
+# One collection or deployment against the switches at a time, across deploy and drift.
+concurrency:
+  group: devices
+  cancel-in-progress: false
+
+env:
+  # Device credentials: a file only act-deploy can read. Never a Gitea secret.
+  ANSIBLE_VAULT_PASSWORD_FILE: /etc/iac/vault_pass
+  IAC_BACKUP_DIR: ${{ github.workspace }}/backups
+  MODEL_SSH: ssh -i /var/lib/act-deploy/.ssh/model_ro -o IdentitiesOnly=yes -o UserKnownHostsFile=/var/lib/act-deploy/.ssh/known_hosts -p ${{ vars.GIT_SSH_PORT }}
+  BACKUPS_SSH: ssh -i /var/lib/act-deploy/.ssh/backups_rw -o IdentitiesOnly=yes -o UserKnownHostsFile=/var/lib/act-deploy/.ssh/known_hosts -p ${{ vars.GIT_SSH_PORT }}
+  NETBOX_TOKEN: ${{ secrets.NETBOX_TOKEN }}
+  NETBOX_API: ${{ vars.NETBOX_URL }}
+  # Alerts: a red run mails the report. Site values are Gitea Actions variables (organization level).
+  ALERT_SMTP: ${{ vars.ALERT_SMTP }}
+  ALERT_FROM: ${{ vars.ALERT_FROM }}
+  ALERT_TO: ${{ vars.ALERT_TO }}
+  IAC_REPORT: ${{ github.workspace }}/report.txt
+  LIMIT: ${{ github.event.inputs.limit }}
+  ALLOW_REMOVALS: ${{ github.event.inputs.allow_removals }}
+  ROLLBACK_TO: ${{ github.event.inputs.rollback_to }}
+  # Names this run's armed change on the devices (iac-model docs/auto-revert.md): apply arms it, revert.yml
+  # undoes it at once when the run failed, otherwise each device undoes it by itself after its timer.
+  CHANGE_ID: ${{ github.run_id }}
+
+jobs:
+  deploy:
+    runs-on: deploy
+    steps:
+      # Free text reaches ansible --limit and git: only names, groups and pattern operators, nothing else.
+      - name: Check the inputs
+        run: |
+          : > "$IAC_REPORT"  # this run's verdicts only (the workspace is reused)
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          re='^[A-Za-z0-9_.,:&!*-]+$'
+          [[ $LIMIT =~ $re ]] || { note "REFUSED: limit '$LIMIT' - use device names, groups, ',' ':' '&' '!' only, no spaces"; exit 1; }
+          re='^(previous|[0-9a-f]{7,40})$'
+          [[ -z $ROLLBACK_TO || $ROLLBACK_TO =~ $re ]] || { note "REFUSED: rollback_to must be empty, previous, or an iac-backups commit id"; exit 1; }
+          echo "limit: $LIMIT  ${ROLLBACK_TO:+rollback_to: $ROLLBACK_TO}"
+
+      - name: Model at main (reviewed code only), and the backups
+        run: |
+          rm -rf model backups
+          GIT_SSH_COMMAND="$MODEL_SSH" git clone -q --depth 1 --branch main git@${{ vars.GIT_SSH_HOST }}:${{ github.repository_owner }}/iac-model.git model
+          GIT_SSH_COMMAND="$BACKUPS_SSH" git clone -q --branch main git@${{ vars.GIT_SSH_HOST }}:${{ github.repository_owner }}/iac-backups.git backups
+          git -C backups config user.name "iac-pipeline"
+          git -C backups config user.email "${{ vars.ALERT_FROM }}"
+          echo "model main: $(git -C model rev-parse --short HEAD)  limit: $LIMIT  allow_removals: $ALLOW_REMOVALS${ROLLBACK_TO:+  rollback_to: $ROLLBACK_TO}"
+
+      - name: Toolchain (locked)
+        working-directory: model
+        run: uv sync --locked && mkdir -p logs
+
+      - name: Inventory from NetBox is not empty
+        working-directory: model
+        run: |
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          # The NetBox plugin prints its own warnings (e.g. "Permission denied: <url>") on stdout before the JSON:
+          # shown in the log, not parsed.
+          n=$(uv run --locked ansible-inventory --list | python3 -c 'import json,sys; s=sys.stdin.read(); i=s.find("{"); [print("NetBox:", l, file=sys.stderr) for l in s[:max(i, 0)].splitlines() if l.strip()]; print(len(json.loads(s[i:])["_meta"]["hostvars"]) if i >= 0 else 0)')
+          test "$n" -gt 0 || { note "NetBox returned no devices (token missing or NetBox unreachable)"; exit 1; }
+          echo "inventory: $n devices"
+
+      # Every selected device must be collected: its plan is computed against its backup, and an old snapshot
+      # would plan the wrong lines. Collect what can be reached, commit that, then refuse by name.
+      - name: Pre-deploy collection
+        working-directory: model
+        run: |
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          targets=$(uv run --locked ansible eos,nxos,cumulus,ios --limit "$LIMIT" --list-hosts)
+          targets=$(awk '/^ *hosts \([0-9]+\):$/ {f=1; next} f {print $1}' <<< "$targets")  # names after the 'hosts (N):' header only
+          # Is there a device for this --limit? (ansible errors on an empty match, so a pass is skipped instead)
+          # Passes are "${LIMIT//:/,},!ios": once a pattern has a comma, ansible no longer splits on ':'.
+          has() { local out; out=$(uv run --locked ansible eos,nxos,cumulus,ios --limit "$1" --list-hosts 2>/dev/null || true); grep -q 'hosts ([1-9]' <<< "$out"; }
+          collect() {  # $1 = log name, $2 = --limit, the rest = how to call uv. Runs to the end and never stops the step.
+            local log=logs/backup-predeploy-$1.log limit=$2 rc; shift 2
+            set +e
+            "$@" ansible-playbook playbooks/backup.yml --limit "$limit" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            echo "collection '$limit': ansible-playbook exit $rc"
+          }
+          rm -f logs/backup-predeploy-*.log
+          ! has "${LIMIT//:/,},!ios" || collect modern "${LIMIT//:/,},!ios" uv run --locked
+          # SHA-1-only SSH devices (IOSvL2) need paramiko 4: see the legacy-ssh group in pyproject.toml
+          ! has "${LIMIT//:/,},&ios" || collect legacy "${LIMIT//:/,},&ios" uv run --locked --no-group modern --group legacy-ssh
+          # PLAY RECAP, one line per device: "Cumulus01 : ok=0 changed=0 unreachable=1 failed=0 ..."
+          recap=$(awk '/^PLAY RECAP/ {r = 1; next} /^$/ {r = 0}
+            r && $2 == ":" {u = f = 0; for (i = 3; i <= NF; i++) {split($i, kv, "="); if (kv[1] == "unreachable") u = kv[2]; if (kv[1] == "failed") f = kv[2]}
+                            print $1, (u > 0 ? "unreachable" : f > 0 ? "failed" : "ok")}' logs/backup-predeploy-*.log)
+          unreachable= failed=
+          for h in $targets; do
+            case $(awk -v h="$h" '$1 == h {print $2; exit}' <<< "$recap") in
+              ok) ;;
+              unreachable) unreachable+=" $h" ;;
+              *) failed+=" $h" ;;
+            esac
+          done
+          notcol=$(echo $unreachable $failed)
+          sha=$(git rev-parse --short HEAD)
+          git -C "$IAC_BACKUP_DIR" add -A
+          git -C "$IAC_BACKUP_DIR" diff --cached --quiet && echo "collected devices unchanged since the last collection" || {
+            git -C "$IAC_BACKUP_DIR" commit -q -m "pre-deploy $sha ($LIMIT${notcol:+; not collected: $notcol})"
+            GIT_SSH_COMMAND="$BACKUPS_SSH" git -C "$IAC_BACKUP_DIR" push -q origin main
+            echo "devices had changed since the last collection - committed as pre-deploy $sha"; }
+          [ -n "$notcol" ] || exit 0
+          for h in $unreachable; do note "UNREACHABLE: $h"; done
+          for h in $failed; do note "COLLECTION FAILED: $h (see its fatal line above)"; done
+          # No match is the normal case. Steps run with pipefail, so a failing grep would fail the step.
+          { grep -hoE 'HOST KEY NOT TRUSTED: [A-Za-z0-9_.-]+ \([^)]*\) presented a key' logs/backup-predeploy-*.log 2>/dev/null || true; } | sort -u | while read -r l; do note "$l that is not in inventory/known_hosts."; done
+          note "DEPLOY REFUSED: nothing was sent. A plan against an old snapshot could send the wrong lines."
+          note "Bring the device back, or run again with limit set to a device that was collected."
+          exit 1
+
+      # Rollback: the target is each device's old backup, not the model. Owned lines only, same plan, push and gate.
+      # previous = the backup just before the last deploy that changed that device (its post-deploy commit's parent).
+      - name: Rollback target
+        if: env.ROLLBACK_TO != ''
+        working-directory: model
+        run: |
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          # Without rollback support in the model, diff.yml would ignore the target and plan the model instead.
+          grep -q 'rollback_dir' playbooks/diff.yml || { note "ROLLBACK REFUSED: iac-model main has no rollback support in diff.yml"; exit 1; }
+          targets=$(uv run --locked ansible eos,nxos,cumulus,ios --limit "$LIMIT" --list-hosts)
+          rm -rf rollback && mkdir rollback
+          for h in $(awk '/^ *hosts \([0-9]+\):$/ {f=1; next} f {print $1}' <<< "$targets"); do
+            ref=$ROLLBACK_TO
+            if [ "$ref" = previous ]; then
+              c=$(git -C "$IAC_BACKUP_DIR" log -1 --format=%H --grep='^post-deploy ' -- "$h")
+              [ -n "$c" ] || { note "ROLLBACK REFUSED: no deploy has changed $h yet, so there is no previous config"; exit 1; }
+              ref=$c^
+            fi
+            git -C "$IAC_BACKUP_DIR" show "$ref:$h" > "rollback/$h" 2>/dev/null && [ -s "rollback/$h" ] ||
+              { note "ROLLBACK REFUSED: iac-backups has no config of $h at $ROLLBACK_TO"; exit 1; }
+            echo "$h: back to the config in backups $(git -C "$IAC_BACKUP_DIR" log -1 --format='%h from %cI (%s)' "$ref")"
+          done
+
+      - name: Plan and guardrails
+        id: plan
+        working-directory: model
+        run: |
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          rb=(); [ -z "$ROLLBACK_TO" ] || rb=(-e "rollback_dir=$PWD/rollback")
+          uv run --locked ansible-playbook playbooks/diff.yml --limit "$LIMIT" "${rb[@]}"
+          for f in remediation/*.cfg; do
+            if [ -s "$f" ]; then echo "== $(basename "$f" .cfg)"; cat "$f"; else echo "== $(basename "$f" .cfg): nothing to send"; fi
+          done
+          # One summary per selected device, or the step fails. No summary must never read as "nothing to do".
+          hosts=$(uv run --locked ansible eos,nxos,cumulus,ios --list-hosts --limit "$LIMIT")
+          hosts=$(awk '/^ *hosts \([0-9]+\):$/ {f=1; next} f {print $1}' <<< "$hosts")
+          test -n "$hosts" || { note "no devices match '$LIMIT'"; exit 1; }
+          counts=$(python3 -c 'import json,sys
+          m=e=0
+          for h in sys.argv[1:]:
+              d=json.load(open("remediation/%s.json" % h)); m+=int(d["missing"]); e+=int(d["extra"])
+          print(m, e)' $hosts)
+          read missing extra <<< "$counts"
+          note "plan: missing=$missing extra=$extra"
+          if [ "$missing" = 0 ] && [ "$extra" = 0 ]; then echo "already converged - nothing to send"; echo "converged=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # A rollback removes what the failed change added: that is the point, so removals need no extra switch.
+          if [ "$extra" != 0 ] && [ "$ALLOW_REMOVALS" != "true" ] && [ -z "$ROLLBACK_TO" ]; then
+            note "REFUSED: the plan removes $extra line(s). A removal can mean someone added something by hand."
+            note "Check the lines above. If removing them is intended, run again with allow_removals."
+            exit 1
+          fi
+          echo "converged=false" >> "$GITHUB_OUTPUT"
+
+      - name: Apply, re-collect and verify (the convergence gate)
+        id: apply
+        if: steps.plan.outputs.converged == 'false'
+        working-directory: model
+        run: |
+          # Is there a device for this --limit? (ansible errors on an empty match, so a pass is skipped instead)
+          has() { local out; out=$(uv run --locked ansible eos,nxos,cumulus,ios --limit "$1" --list-hosts 2>/dev/null || true); grep -q 'hosts ([1-9]' <<< "$out"; }
+          # Each run pushes, re-collects and gates its own devices. IOS gets its own run for paramiko 4 (legacy-ssh),
+          # after the others; a failed first run stops the step before IOS is touched.
+          rb=(); [ -z "$ROLLBACK_TO" ] || rb=(-e "rollback_dir=$PWD/rollback")
+          # apply.yml checks removals again, in the plan it sends: pass the operator's choice on.
+          [ "$ALLOW_REMOVALS" != true ] || rb+=(-e allow_removals=true)
+          ! has "${LIMIT//:/,},!ios" || uv run --locked ansible-playbook playbooks/apply.yml --limit "${LIMIT//:/,},!ios" -e pipeline_confirmed=true -e change_id="$CHANGE_ID" "${rb[@]}"
+          ! has "${LIMIT//:/,},&ios" || uv run --locked --no-group modern --group legacy-ssh ansible-playbook playbooks/apply.yml --limit "${LIMIT//:/,},&ios" -e pipeline_confirmed=true -e change_id="$CHANGE_ID" "${rb[@]}"
+
+      # Runs whenever the plan reached a decision, including after a failed apply.
+      # DEPLOYED: the last full deployment that sent something and passed the gate.
+      # CONVERGED: the last model all devices were verified against (gate, no-op deploy, or a green drift check).
+      - name: Record the result in the backups
+        if: always() && steps.plan.outputs.converged != ''
+        working-directory: model
+        run: |
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          # Is there a device for this --limit? (ansible errors on an empty match, so a pass is skipped instead)
+          has() { local out; out=$(uv run --locked ansible eos,nxos,cumulus,ios --limit "$1" --list-hosts 2>/dev/null || true); grep -q 'hosts ([1-9]' <<< "$out"; }
+          sha=$(git rev-parse --short HEAD)
+          stamp() { printf 'model %s\n%s %s\nrun %s/%s/actions/runs/%s\n' "$(git rev-parse HEAD)" "$1" "$(date -u +%FT%TZ)" "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}"; }
+          last=$(sed -n 's/^model //p' "$IAC_BACKUP_DIR/CONVERGED" 2>/dev/null || true)
+          # A rollback puts devices on an old config, not on the model: it never stamps DEPLOYED or CONVERGED.
+          full=false; [ "$LIMIT" != all ] || [ -n "$ROLLBACK_TO" ] || full=true
+          if [ "${{ steps.plan.outputs.converged }}" = true ]; then
+            msg="verified $sha ($LIMIT, already converged)"
+            [ -z "$ROLLBACK_TO" ] || msg="rollback ($LIMIT to $ROLLBACK_TO, already there)"
+            if [ "$full" = true ] && [ "$last" != "$(git rev-parse HEAD)" ]; then stamp verified > "$IAC_BACKUP_DIR/CONVERGED"; fi
+          else
+            if [ "${{ steps.apply.outcome }}" != success ]; then
+              note "apply did not succeed - reverting this run's armed change now, then collecting again"
+              ! has "${LIMIT//:/,},!ios" || uv run --locked ansible-playbook playbooks/revert.yml --limit "${LIMIT//:/,},!ios" -e change_id="$CHANGE_ID" || note "REVERT NOW incomplete: the devices still undo the change by themselves when their timer runs out"
+              ! has "${LIMIT//:/,},&ios" || uv run --locked --no-group modern --group legacy-ssh ansible-playbook playbooks/revert.yml --limit "${LIMIT//:/,},&ios" -e change_id="$CHANGE_ID" || note "REVERT NOW incomplete (IOS): the switch still undoes the change by itself when its timer runs out"
+              ! has "${LIMIT//:/,},!ios" || uv run --locked ansible-playbook playbooks/backup.yml --limit "${LIMIT//:/,},!ios" || echo "post-attempt collection incomplete: an unreachable device keeps its pre-deploy file"
+              ! has "${LIMIT//:/,},&ios" || uv run --locked --no-group modern --group legacy-ssh ansible-playbook playbooks/backup.yml --limit "${LIMIT//:/,},&ios" || echo "post-attempt collection incomplete (IOS): an unreachable device keeps its pre-deploy file"
+            fi
+            msg="post-deploy $sha ($LIMIT, gate: ${{ steps.apply.outcome }})"
+            [ -z "$ROLLBACK_TO" ] || msg="rollback ($LIMIT to $ROLLBACK_TO, gate: ${{ steps.apply.outcome }})"
+            if [ "$full" = true ] && [ "${{ steps.apply.outcome }}" = success ]; then
+              stamp deployed > "$IAC_BACKUP_DIR/DEPLOYED"
+              stamp verified > "$IAC_BACKUP_DIR/CONVERGED"
+            fi
+          fi
+          git -C "$IAC_BACKUP_DIR" add -A
+          git -C "$IAC_BACKUP_DIR" diff --cached --quiet && { echo "nothing to record"; exit 0; }
+          git -C "$IAC_BACKUP_DIR" commit -q -m "$msg"
+          GIT_SSH_COMMAND="$BACKUPS_SSH" git -C "$IAC_BACKUP_DIR" push -q origin main
+          git --no-pager -C "$IAC_BACKUP_DIR" log --oneline -1
+
+      # Last, only when the run is red: mail the verdicts of this run. Green runs send nothing, and so does a
+      # device missing for less than ALERT_AFTER_MIN (drift), which is reported but not an alert.
+      - name: Alert mail (red runs only)
+        if: failure()
+        run: |
+          report=$(cat "$IAC_REPORT" 2>/dev/null || true)
+          [ -n "$report" ] || report="No verdict was recorded: a step failed before it could say why. See the run."
+          # The subject is the most important problem of the run, not just the first line printed.
+          subject=
+          for p in '^HOST KEY NOT TRUSTED' '^COLLECTION OUTAGE' '^DRIFT:' '^STATE FAILURE' '^UNREACHABLE: [^ ]+ for ' \
+                   '^COLLECTION FAILED: [^ ]+ \(a task' '^NetBox returned' '^ROLLBACK REFUSED' '^DEPLOY REFUSED' '^REFUSED' \
+                   '^apply did not succeed' '^UNREACHABLE' '^COLLECTION FAILED' '^no devices'; do
+            subject=$(grep -m1 -E "$p" <<< "$report" || true); [ -z "$subject" ] || break
+          done
+          [ -n "$subject" ] || subject=$(head -1 <<< "$report")
+          run="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          {
+            printf 'From: %s\nTo: %s\nSubject: [iac] %s RED: %s\nContent-Type: text/plain; charset=utf-8\n\n' \
+              "$ALERT_FROM" "$ALERT_TO" "${{ github.workflow }}" "${subject:0:150}"
+            printf '%s\n\nRun: %s\n' "$report" "$run"
+          } > alert.eml
+          if curl -sS --max-time 20 --url "$ALERT_SMTP" --mail-from "$ALERT_FROM" --mail-rcpt "$ALERT_TO" -T alert.eml; then
+            echo "alert mail sent to $ALERT_TO: $subject"
+          else
+            echo "WARNING: the alert mail could not be sent via $ALERT_SMTP - the run is red anyway"
+          fi

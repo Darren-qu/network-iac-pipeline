@@ -1,0 +1,25 @@
+name: ci
+on:
+  push:
+    branches: ['**']
+    # Only what these tests check: a push that changes nothing here does not wait for them.
+    paths:
+      - '.gitea/workflows/**'
+      - 'tests/**'
+      - 'pyproject.toml'
+      - 'uv.lock'
+
+# The workflows that log in to devices, tested offline: fake devices, a local backups repo, no secrets.
+# Runs on the CI runner, never on the deploy runner that holds device credentials.
+jobs:
+  workflows:
+    runs-on: ci
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain (locked)
+        run: uv sync --locked
+
+      - name: bash -n, then the drift, deploy and rollback scenarios
+        run: uv run --locked tests/run_all.sh

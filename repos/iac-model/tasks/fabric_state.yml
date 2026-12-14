@@ -1,0 +1,47 @@
+# Included once per switch that has a fabric.
+- name: Work out what to expect from the other switches
+  ansible.builtin.set_fact:
+    fabric_expected: >-
+      {{ groups['all'] | reject('equalto', inventory_hostname) | map('extract', hostvars)
+         | selectattr('fabric', 'defined') | map(attribute='fabric') | select | list | fabric_expectations }}
+
+- name: Build the read-only commands
+  ansible.builtin.set_fact:
+    fabric_cmds: "{{ platform | fabric_commands(fabric.loopback | address_of, fabric_expected.prefixes, fabric_expected.targets) }}"
+
+- name: Read the fabric state (EOS and NX-OS)
+  ansible.netcommon.cli_command:
+    command: "{{ item.command }}"
+  loop: "{{ fabric_cmds }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: fabric_cli
+  when: "'cumulus' not in group_names"
+
+- name: Read the fabric state (Cumulus)
+  ansible.builtin.command: "{{ item.command }}"
+  loop: "{{ fabric_cmds }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: fabric_nvue
+  changed_when: false
+  failed_when: false
+  when: "'cumulus' in group_names"
+
+- name: Check it against the model
+  ansible.builtin.set_fact:
+    fabric_verdict: "{{ platform | check_fabric(fabric_raw, fabric.ports | list, fabric_expected.prefixes, fabric_expected.targets) }}"
+  vars:
+    fabric_results: "{{ (fabric_cli if 'cumulus' not in group_names else fabric_nvue).results }}"
+    fabric_raw: "{{ dict(fabric_cmds | map(attribute='key') | zip(fabric_results | map(attribute='stdout'))) }}"
+
+- name: Report
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }} fabric: {{ 'ok' if fabric_verdict.problems | length == 0 else 'PROBLEM' }}
+      {{ fabric_verdict.info }} {{ fabric_verdict.problems }}
+
+- name: Assert the fabric works
+  ansible.builtin.assert:
+    that: fabric_verdict.problems | length == 0
+    fail_msg: "{{ inventory_hostname }} fabric: {{ fabric_verdict.problems | join('; ') }}"

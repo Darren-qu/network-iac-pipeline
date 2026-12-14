@@ -1,0 +1,107 @@
+name: ci
+on:
+  push:
+    branches: ['**']
+
+# Devices come from NetBox (read-only token). Never device credentials.
+env:
+  NETBOX_TOKEN: ${{ secrets.NETBOX_TOKEN }}
+  NETBOX_API: ${{ vars.NETBOX_URL }}
+
+# Branch pushes let plan use the bot's read-only backups token. It never gets device credentials.
+jobs:
+  # Static checks: no secrets, no backups, no devices. Fails fast on typos.
+  checks:
+    runs-on: ci
+    steps:
+      - name: Checkout model
+        uses: actions/checkout@v4
+
+      - name: Toolchain (locked)
+        run: uv sync --locked
+
+      - name: Local log directory
+        run: mkdir -p logs
+
+      - name: Syntax check every playbook
+        run: for p in playbooks/*.yml; do uv run --locked ansible-playbook "$p" --syntax-check || exit 1; done
+
+      - name: Lint
+        run: uv run --locked ansible-lint playbooks/
+
+      - name: Inventory keys, values and credential placement
+        run: uv run --locked python tests/check_inventory.py
+
+      - name: Filter unit tests
+        run: uv run --locked python -m unittest discover -s tests -v
+
+      - name: Offline end-to-end (model against fixture snapshots)
+        run: uv run --locked python tests/check_snapshots.py
+
+      - name: Effective config
+        run: uv run --locked tests/check_config.sh
+
+  # Plan: what applying this commit would send, against the last collected backups.
+  # Drift here is expected for a real change, so it is reported, not failed on.
+  plan:
+    needs: checks
+    runs-on: ci
+    env:
+      IAC_BACKUP_DIR: ${{ github.workspace }}/_backups
+    steps:
+      - name: No vault key in the environment
+        run: |
+          test -z "${ANSIBLE_VAULT_PASSWORD_FILE:-}" || { echo "ANSIBLE_VAULT_PASSWORD_FILE is set in plan"; exit 1; }
+          echo "ok: ANSIBLE_VAULT_PASSWORD_FILE not set"
+
+      - name: Checkout model
+        uses: actions/checkout@v4
+
+      - name: Check BACKUPS_TOKEN can read the backups repo
+        env:
+          T: ${{ secrets.BACKUPS_TOKEN }}
+        run: |
+          test -n "$T" || { echo "BACKUPS_TOKEN is empty: org secret missing or misnamed"; exit 1; }
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: token $T" ${{ github.server_url }}/api/v1/repos/${{ github.repository_owner }}/iac-backups)
+          echo "backups API: $code"
+          test "$code" = 200
+
+      - name: Checkout backups (the snapshot this plan is computed against)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/iac-backups
+          ref: main
+          token: ${{ secrets.BACKUPS_TOKEN }}
+          path: _backups
+
+      - name: Record which snapshot
+        run: git --no-pager -C _backups log -1 --format="backups snapshot %h from %cI - %s"
+
+      - name: Local log directory
+        run: mkdir -p logs
+
+      - name: Toolchain (locked)
+        run: uv sync --locked
+
+      - name: Device credentials cannot be decrypted here
+        run: |
+          # ansible (not ansible-vault) never prompts for a vault password, so this can't hang.
+          # here-string, not 'echo | grep -q': under pipefail, grep -q exiting early can SIGPIPE echo.
+          # An empty secrets/ fails too: the unmatched glob makes ansible fail, so it's 'inconclusive'. n is a second guard.
+          n=0
+          for f in secrets/*.yml; do
+            out=$(timeout 60 uv run --locked ansible localhost -m ansible.builtin.include_vars -a "file=$f" -vvv </dev/null 2>&1) && { echo "plan can decrypt $f"; exit 1; }
+            grep -qF "no vault secrets found" <<< "$out" || { echo "check inconclusive for $f:"; echo "$out" | tail -5; exit 1; }
+            n=$((n+1))
+          done
+          test "$n" -gt 0 || { echo "no files in secrets/ - nothing was checked"; exit 1; }
+          echo "ok: none of the $n files in secrets/ can be decrypted in this job"
+
+      - name: Plan
+        run: uv run --locked ansible-playbook playbooks/diff.yml
+
+      - name: Commands this commit would send
+        run: |
+          for f in remediation/*.cfg; do
+            if [ -s "$f" ]; then echo "== $(basename "$f" .cfg)"; cat "$f"; else echo "== $(basename "$f" .cfg): nothing to send"; fi
+          done

@@ -1,0 +1,8 @@
+{% for line in remediation %}
+{{ line }}
+{% endfor %}
+{% if remediation %}
+{% for line in remediation_footer %}
+{{ line }}
+{% endfor %}
+{% endif %}

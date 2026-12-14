@@ -1,0 +1,2 @@
+# The pipeline's own switch account (local, TACACS+, RADIUS or LDAP). Its password is in secrets/eos.yml, encrypted.
+ansible_user: __DEVICE_USER__

@@ -1,0 +1,12 @@
+# What must be true on every managed device. Built from the production backups, not from memory:
+# each line must be exactly what EOS prints in show running-config, or drift reports it forever.
+# An empty list means "don't manage this domain", never "delete everything".
+ntp_servers:
+__NTP_SERVERS_YAML__
+# Extra words EOS prints after the address on every ntp server line (e.g. "iburst"), or "".
+ntp_server_options: "__NTP_SERVER_OPTIONS__"
+
+# Not modelled in production yet. Empty, so templates and checks have nothing to do.
+vlans: {}
+access_ports: {}
+fabric: {}

@@ -1,0 +1,3 @@
+{% for s in ntp_servers %}
+ntp server {% if mgmt_vrf != 'default' %}vrf {{ mgmt_vrf }} {% endif %}{{ s }}{{ (' ' ~ ntp_server_options) if ntp_server_options else '' }}
+{% endfor %}

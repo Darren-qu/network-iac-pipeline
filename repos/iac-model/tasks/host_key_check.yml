@@ -1,0 +1,24 @@
+# Before any login: is the key this device presents the reviewed one in inventory/known_hosts?
+# OpenSSH in strict mode, no authentication attempted. network_cli cannot do this itself (it accepts any key
+# in a non-interactive run). A device that cannot be reached passes here, so the login reports it as
+# unreachable; only a key mismatch stops the device.
+- name: Device host key is the reviewed one (OpenSSH, strict, no login)
+  ansible.builtin.command:
+    argv: "{{ ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' ~ inventory_dir ~ '/known_hosts',
+              '-o', 'GlobalKnownHostsFile=/dev/null', '-o', 'PreferredAuthentications=none', '-o', 'ConnectTimeout=10',
+              '-p', (ansible_port | default(22)) | string]
+             + (['-o', 'KexAlgorithms=+diffie-hellman-group14-sha1', '-o', 'HostKeyAlgorithms=+ssh-rsa'] if 'ios' in group_names else [])
+             + ['iac-hostkey-check@' ~ ansible_host, 'true'] }}"
+  delegate_to: localhost
+  register: host_key
+  changed_when: false
+  failed_when: false
+
+- name: Refuse a device whose key is unknown or changed
+  ansible.builtin.assert:
+    that: host_key.stderr is not search('Host key verification failed|IDENTIFICATION HAS CHANGED|No .* host key is known')
+    fail_msg: >-
+      HOST KEY NOT TRUSTED: {{ inventory_hostname }} ({{ ansible_host }}) presented a key that is not in
+      inventory/known_hosts. Nothing was sent. Check the key on the device console; if it changed on purpose,
+      update inventory/known_hosts in a PR.
+    quiet: true

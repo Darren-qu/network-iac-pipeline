@@ -1,0 +1,68 @@
+- name: Render first
+  ansible.builtin.import_playbook: render.yml
+
+- name: Offline drift report (never touches a device)
+  hosts: eos,nxos,cumulus,ios
+  gather_facts: false
+  vars:
+    model_dir: "{{ playbook_dir }}/.."
+    backup_dir: "{{ lookup('env', 'IAC_BACKUP_DIR') | default(lookup('env', 'HOME') ~ '/iac/backups', true) }}"
+    # Rollback: -e rollback_dir=<dir of old backups> makes an old backup the target instead of the rendered
+    # model. Plan, push and gate then all aim at the config the device had, owned lines only.
+    intent_dir: "{{ rollback_dir | default(model_dir ~ '/rendered') }}"
+  tasks:
+    - name: Ensure the output directory exists
+      ansible.builtin.file:
+        path: "{{ model_dir }}/remediation"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+
+    - name: Refuse an empty intent
+      ansible.builtin.assert:
+        that:
+          - ntp_servers | length > 0
+        fail_msg: "An empty intent list would delete every server in that domain. Refusing."
+
+    - name: Refuse an empty or missing snapshot
+      ansible.builtin.assert:
+        that: (lookup('file', backup_dir ~ '/' ~ inventory_hostname) | trim | length) > 0
+        fail_msg: "The backup for {{ inventory_hostname }} is empty. An empty snapshot must fail, not look like drift."
+
+    - name: Refuse an empty or missing rollback target
+      ansible.builtin.assert:
+        that: (lookup('file', intent_dir ~ '/' ~ inventory_hostname) | trim | length) > 0
+        fail_msg: "No rollback target for {{ inventory_hostname }} in {{ intent_dir }}. Refusing rather than removing every owned line."
+      when: rollback_dir is defined
+
+    - name: Load owned lines from the backup, and intended lines from the render (or the rollback target)
+      ansible.builtin.set_fact:
+        actual: "{{ lookup('file', backup_dir ~ '/' ~ inventory_hostname) | owned_lines(owned_regex, owned_contexts) }}"
+        wanted: "{{ lookup('file', intent_dir ~ '/' ~ inventory_hostname) | owned_lines(owned_regex, owned_contexts) }}"
+
+    - name: Compute drift
+      ansible.builtin.set_fact:
+        missing: "{{ wanted | reject('in', actual) | list }}"
+        extra: "{{ actual | difference(wanted) | sort }}"
+
+    - name: Build remediation (adds first, then removals; blocks closed with exit)
+      ansible.builtin.set_fact:
+        remediation: "{{ missing | build_remediation(extra, negate_regex, negate_with, singleton_regex, block_regex) }}"
+
+    - name: Write remediation file
+      ansible.builtin.template:
+        src: "{{ model_dir }}/templates/remediation.j2"
+        dest: "{{ model_dir }}/remediation/{{ inventory_hostname }}.cfg"
+        mode: "0644"
+      delegate_to: localhost
+
+    - name: Write machine-readable summary
+      ansible.builtin.copy:
+        content: "{{ {'missing': missing | length, 'extra': extra | length} | to_json }}\n"
+        dest: "{{ model_dir }}/remediation/{{ inventory_hostname }}.json"
+        mode: "0644"
+      delegate_to: localhost
+
+    - name: Drift summary
+      ansible.builtin.debug:
+        msg: "owned={{ actual | length }} missing={{ missing | length }} extra={{ extra | length }}"

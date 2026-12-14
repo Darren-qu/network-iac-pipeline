@@ -1,0 +1,11 @@
+# Site values and collected keys stay on your machines, never in this repository.
+config.env
+known_hosts.reviewed
+
+# Tool output
+.venv/
+__pycache__/
+logs/
+rendered/
+remediation/
+.ansible/

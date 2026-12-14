@@ -1,0 +1,17 @@
+plugin: netbox.netbox.nb_inventory
+# api_endpoint comes from NETBOX_API (a Gitea Actions variable), the token from NETBOX_TOKEN (a secret).
+validate_certs: true
+token:
+  type: Bearer
+  value: "{{ lookup('env', 'NETBOX_TOKEN') }}"
+# platforms = how to talk to a device; device_roles = what it does. Slugs become group names as they are,
+# so no role slug may equal a platform slug, "all" or "ungrouped".
+group_by: [platforms, device_roles]
+group_names_raw: true
+# Managed = active and tagged iac-managed in NetBox. Remove the tag to take a device out of the pipeline.
+query_filters:
+  - status: active
+  - tag: iac-managed
+compose:
+  nb_serial: serial
+  nb_tags: tags

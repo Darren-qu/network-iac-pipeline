@@ -1,0 +1,228 @@
+- name: Fresh backup (same run)
+  ansible.builtin.import_playbook: backup.yml
+
+- name: Diff against that backup
+  ansible.builtin.import_playbook: diff.yml
+
+# One id for the whole run: it names the EOS session and the NX-OS checkpoint and job, so confirm.yml
+# and revert.yml act on exactly this change. The deploy workflow passes -e change_id=<run id>.
+- name: Change id
+  hosts: eos,nxos,cumulus,ios
+  gather_facts: false
+  tasks:
+    - name: One id for every device of this run
+      ansible.builtin.set_fact:
+        change_tag: "iac-{{ change_id | default(now(utc=true).strftime('%Y%m%d%H%M%S')) }}"
+      run_once: true  # noqa: run-once[task] (linear strategy: one value, set for every host of the play)
+
+- name: Apply remediation, armed (one device at a time)
+  hosts: eos,nxos,cumulus,ios
+  gather_facts: false
+  serial: 1
+  vars:
+    model_dir: "{{ playbook_dir }}/.."
+    # The device undoes the change by itself unless the run confirms it after every check has passed.
+    # Long enough for push, re-collect and the checks of all devices of one run.
+    revert_min: "{{ revert_after_min | default(10) | int }}"
+  tasks:
+    - name: Load remediation
+      ansible.builtin.set_fact:
+        fix_lines: "{{ lookup('file', model_dir ~ '/remediation/' ~ inventory_hostname ~ '.cfg').splitlines() | reject('equalto', '') | list }}"
+
+    - name: No drift, nothing to send
+      ansible.builtin.meta: end_host
+      when: fix_lines | length == 0
+
+    # The deploy workflow checks removals in its own plan, but this playbook collects and diffs again before it
+    # pushes: a device changed in between can bring a removal the workflow never saw. So the guard is repeated
+    # here, on the plan that is actually sent. A rollback (rollback_dir) removes what the failed change added:
+    # that is the point.
+    - name: Removals in the plan that will be sent
+      ansible.builtin.set_fact:
+        plan_extra: "{{ (lookup('file', model_dir ~ '/remediation/' ~ inventory_hostname ~ '.json') | from_json).extra | int }}"
+
+    - name: Refuse to remove lines unless removals are allowed
+      ansible.builtin.assert:
+        that: plan_extra | int == 0 or (allow_removals | default(false) | bool) or rollback_dir is defined
+        fail_msg: >-
+          REFUSED: the plan for {{ inventory_hostname }} removes {{ plan_extra }} line(s), and removals are not
+          allowed (-e allow_removals=true). A removal can mean someone added something by hand. Nothing sent.
+        quiet: true
+
+    - name: Exactly what will be sent
+      ansible.builtin.debug:
+        var: fix_lines
+
+    - name: Confirm (a person types yes; a pipeline passes pipeline_confirmed=true)
+      ansible.builtin.pause:
+        prompt: "Type yes to send the lines above to {{ inventory_hostname }}"
+      register: confirm
+      when: not (pipeline_confirmed | default(false) | bool)
+
+    - name: Refuse unless confirmed (non-interactive pause continues silently)
+      ansible.builtin.assert:
+        that: (pipeline_confirmed | default(false) | bool) or (confirm.user_input | default('') == 'yes')
+        fail_msg: "Not confirmed - nothing sent."
+
+    - name: The revert timer is between 2 and 59 minutes
+      ansible.builtin.assert:
+        that: 2 <= revert_min | int <= 59
+        fail_msg: "revert_after_min must be 2..59, got {{ revert_min }}."
+        quiet: true
+
+    - name: Auto-revert prerequisite is configured (NX-OS scheduler)
+      cisco.nxos.nxos_command:
+        commands: [show feature | include scheduler]
+      register: prereq_nxos
+      when: "'nxos' in group_names"
+
+    - name: Auto-revert prerequisite is configured (IOS archive)
+      cisco.ios.ios_command:
+        commands: [show archive]
+      register: prereq_ios
+      when: "'ios' in group_names"
+
+    - name: Refuse to push without auto-revert
+      ansible.builtin.assert:
+        that: >-
+          ('nxos' in group_names and prereq_nxos.stdout[0] is search('scheduler\s+\d+\s+enabled'))
+          or ('ios' in group_names and prereq_ios.stdout[0] is not search('not enabled'))
+        fail_msg: >-
+          PREREQUISITE MISSING on {{ inventory_hostname }}: a push could not undo itself. Nothing was sent.
+          {{ 'Configure: feature scheduler' if 'nxos' in group_names else 'Configure: archive / path flash:iac-archive / maximum 3' }}
+        quiet: true
+      when: "'nxos' in group_names or 'ios' in group_names"
+
+    # NX-OS stores the scheduled rollback as an absolute time on its own clock. If that clock is wrong and NTP
+    # corrects it while the change is armed, the rollback fires at once and undoes the change (seen on the lab:
+    # NXOS 1.5 h behind, the NTP deploy itself stepped the clock, the rollback ran). allow_clock_skew=true
+    # overrides, e.g. to deploy the NTP fix itself; check the device after such a deploy.
+    - name: Clock of the switch (NX-OS)
+      cisco.nxos.nxos_command:
+        commands: [show clock | json]
+      register: nxos_clock
+      when: "'nxos' in group_names"
+
+    - name: Refuse to arm an NX-OS switch whose clock is off by more than 2 minutes
+      ansible.builtin.assert:
+        that: >-
+          (allow_clock_skew | default(false) | bool)
+          or ((nxos_clock.stdout[0].simple_time | regex_replace('^\*', '') | trim
+               | to_datetime('%H:%M:%S.%f %Z %a %b %d %Y')) - now(utc=true)).total_seconds() | abs < 120
+        fail_msg: >-
+          CLOCK SKEW on {{ inventory_hostname }}: its clock says {{ nxos_clock.stdout[0].simple_time }}. Its rollback
+          timer is absolute on that clock, and an NTP correction while armed would roll the change back at once.
+          Nothing was sent. Fix NTP first, or deploy with -e allow_clock_skew=true and check the device afterwards.
+        quiet: true
+      when: "'nxos' in group_names"
+
+    # eos_config and nxos_config silently drop a line that already appeared earlier in the list
+    # (NetworkConfig.add skips duplicates), and BGP repeats real commands. So the lines are sent as they
+    # are. Each device gets its whole stream in one call: a call stops at the first command the device
+    # rejects, where a loop of one task per line keeps sending the rest. Nothing is saved here:
+    # confirm (last play) saves, after the checks.
+    - name: Push (EOS), armed - a config session committed with a timer
+      when: "'eos' in group_names"
+      block:
+        - name: Session, the lines in order, commit timer (no save yet)
+          arista.eos.eos_command:
+            commands: "{{ ['configure session ' ~ change_tag] + fix_lines + ['commit timer 00:%02d:00' % (revert_min | int)] }}"
+
+      rescue:
+        - name: Throw the session away (lines in a session are not applied until the commit)
+          arista.eos.eos_command:
+            commands:
+              - "configure session {{ change_tag }} abort"
+          failed_when: false
+
+        - name: Stop
+          ansible.builtin.fail:
+            msg: >-
+              Push to {{ inventory_hostname }} failed part way. The lines were in a configuration session that was
+              not committed, and the session is aborted: nothing of it is applied.
+
+    # NX-OS has no commit timer for plain configuration: a scheduler job rolls back to a checkpoint taken just
+    # before the change. The checkpoint is taken twice, so it already holds the job: a rollback that fires
+    # restores a config in which its own job still exists. confirm.yml removes job, schedule and checkpoint.
+    - name: Push (NX-OS), armed - checkpoint and a scheduled rollback
+      when: "'nxos' in group_names"
+      block:
+        - name: Checkpoint, rollback job in N minutes, checkpoint again, the lines in order (no save yet)
+          cisco.nxos.nxos_command:
+            commands: >-
+              {{ ['checkpoint ' ~ change_tag, 'configure terminal',
+                  'scheduler job name ' ~ change_tag, 'rollback running-config checkpoint ' ~ change_tag, 'exit',
+                  'scheduler schedule name ' ~ change_tag, 'job name ' ~ change_tag, 'time start +' ~ revert_min, 'end',
+                  'no checkpoint ' ~ change_tag, 'checkpoint ' ~ change_tag, 'configure terminal']
+                 + fix_lines + ['end'] }}
+
+      rescue:
+        - name: Leave configuration mode after a failure
+          cisco.nxos.nxos_command:
+            commands:
+              - end
+          failed_when: false
+
+        - name: Stop, the scheduled rollback is still armed
+          ansible.builtin.fail:
+            msg: >-
+              Push to {{ inventory_hostname }} failed part way. The device may be partly configured; its scheduled
+              rollback to checkpoint {{ change_tag }} is armed (revert.yml rolls back at once).
+
+    # One shell command, the lines joined with &&: the first failing nv command ends it, so the apply
+    # at the end is never reached after a failed nv set. The footer applies with --confirm.
+    # nv config detach first: a reverted apply (timer or --confirm-no) stays in NVUE's pending config, and
+    # the next apply would send it again. Detach starts this push from the applied config.
+    - name: Push (Cumulus), armed - nv config apply --confirm
+      ansible.builtin.shell:  # noqa: command-instead-of-shell (the && chain is the point)
+        cmd: "{{ (['nv config detach'] + fix_lines) | join(' && ') }}"
+      when: "'cumulus' in group_names"
+      changed_when: true  # only reached when there are lines to send
+
+    - name: Push (IOS), armed - configure terminal revert timer
+      when: "'ios' in group_names"
+      block:
+        - name: Configure with revert timer, the lines in order, end (no save yet)
+          cisco.ios.ios_command:
+            commands: "{{ ['configure terminal revert timer ' ~ revert_min] + fix_lines + ['end'] }}"
+
+      rescue:
+        - name: Leave configuration mode after a failure
+          cisco.ios.ios_command:
+            commands:
+              - end
+          failed_when: false
+
+        - name: Stop, the revert timer is still armed
+          ansible.builtin.fail:
+            msg: >-
+              Push to {{ inventory_hostname }} failed part way. The device may be partly configured; its revert
+              timer is armed (revert.yml reverts at once).
+
+    - name: Armed, waiting for the checks
+      ansible.builtin.set_fact:
+        armed: true
+
+- name: Re-collect after the change
+  ansible.builtin.import_playbook: backup.yml
+
+- name: Verify convergence (fails the run on any drift)
+  ansible.builtin.import_playbook: verify.yml
+
+- name: Verify port state (read-only)
+  ansible.builtin.import_playbook: verify_state.yml
+
+# Only devices that passed every check above get here (a failed device leaves the play). Confirming keeps the
+# change and saves it; a device that is never confirmed undoes the change by itself when its timer runs out.
+- name: Confirm and save (only after every check passed)
+  ansible.builtin.import_playbook: confirm.yml
+
+# Collect once more: the collection above ran while the change was still armed (on NX-OS it holds the
+# scheduler rollback job), and the deploy records this backup as the result.
+- name: Re-collect after the confirm (the backup the deploy records)
+  ansible.builtin.import_playbook: backup.yml
+
+# The confirm saves whatever runs at that moment. If the device changed under it (an NX-OS rollback that fired
+# early, someone else configuring it), the run must not report success: check the final config once more.
+- name: Verify convergence of the final config (after the confirm)
+  ansible.builtin.import_playbook: verify.yml

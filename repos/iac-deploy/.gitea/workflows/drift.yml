@@ -1,0 +1,262 @@
+name: drift
+on:
+  schedule:
+    - cron: "*/30 * * * *"   # Gitea runs schedules in UTC; every 30 min doesn't care
+  workflow_dispatch:
+
+concurrency:
+  group: devices
+  cancel-in-progress: false
+
+env:
+  ANSIBLE_VAULT_PASSWORD_FILE: /etc/iac/vault_pass
+  IAC_BACKUP_DIR: ${{ github.workspace }}/backups
+  MODEL_SSH: ssh -i /var/lib/act-deploy/.ssh/model_ro -o IdentitiesOnly=yes -o UserKnownHostsFile=/var/lib/act-deploy/.ssh/known_hosts -p ${{ vars.GIT_SSH_PORT }}
+  BACKUPS_SSH: ssh -i /var/lib/act-deploy/.ssh/backups_rw -o IdentitiesOnly=yes -o UserKnownHostsFile=/var/lib/act-deploy/.ssh/known_hosts -p ${{ vars.GIT_SSH_PORT }}
+  NETBOX_TOKEN: ${{ secrets.NETBOX_TOKEN }}
+  NETBOX_API: ${{ vars.NETBOX_URL }}
+  # Alerts: a red run mails the report. Site values are Gitea Actions variables (organization level).
+  ALERT_SMTP: ${{ vars.ALERT_SMTP }}
+  ALERT_FROM: ${{ vars.ALERT_FROM }}
+  ALERT_TO: ${{ vars.ALERT_TO }}
+  IAC_REPORT: ${{ github.workspace }}/report.txt
+  # A device that misses collection turns the run red once it has been down this long (60 = the third
+  # missed run at */30). 0 = red on the first miss. A failed task, or a fleet-wide outage, is red at once.
+  ALERT_AFTER_MIN: 60
+  # This share of the devices unreachable in one run (at least 2) points at the path: runner, jump host, mgmt network.
+  OUTAGE_PCT: 50
+
+jobs:
+  drift:
+    runs-on: deploy
+    steps:
+      - name: Model at main, and the backups
+        run: |
+          : > "$IAC_REPORT"  # this run's verdicts only (the workspace is reused)
+          rm -rf model backups
+          GIT_SSH_COMMAND="$MODEL_SSH" git clone -q --depth 1 --branch main git@${{ vars.GIT_SSH_HOST }}:${{ github.repository_owner }}/iac-model.git model
+          GIT_SSH_COMMAND="$BACKUPS_SSH" git clone -q --branch main git@${{ vars.GIT_SSH_HOST }}:${{ github.repository_owner }}/iac-backups.git backups
+          git -C backups config user.name "iac-pipeline"
+          git -C backups config user.email "${{ vars.ALERT_FROM }}"
+
+      - name: Toolchain (locked)
+        working-directory: model
+        run: uv sync --locked && mkdir -p logs
+
+      - name: Inventory from NetBox is not empty
+        working-directory: model
+        run: |
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          # The NetBox plugin prints its own warnings (e.g. "Permission denied: <url>") on stdout before the JSON:
+          # shown in the log, not parsed.
+          n=$(uv run --locked ansible-inventory --list | python3 -c 'import json,sys; s=sys.stdin.read(); i=s.find("{"); [print("NetBox:", l, file=sys.stderr) for l in s[:max(i, 0)].splitlines() if l.strip()]; print(len(json.loads(s[i:])["_meta"]["hostvars"]) if i >= 0 else 0)')
+          test "$n" -gt 0 || { note "NetBox returned no devices (token missing or NetBox unreachable)"; exit 1; }
+          echo "inventory: $n devices"
+
+      # One device that cannot be reached must not stop the others: each pass runs to the end, and its PLAY RECAP
+      # decides per device. Collected = unreachable=0 failed=0. Any other device keeps its old file and is named
+      # in the outputs, so the steps below leave it out and the last step decides whether that is an alert.
+      - name: Collect from every reachable device, and commit what was collected
+        id: collect
+        working-directory: model
+        run: |
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          # Every device the backup play targets, from one inventory call that must succeed. A device no pass reports
+          # as collected counts as not collected, so a pass that never got going cannot read as green.
+          targets=$(uv run --locked ansible eos,nxos,cumulus,ios --list-hosts)
+          targets=$(awk '/^ *hosts \([0-9]+\):$/ {f=1; next} f {print $1}' <<< "$targets")  # names after the 'hosts (N):' header only
+          rm -f logs/backup-pass-*.log
+          collect() {  # $1 = log name, $2 = --limit, the rest = how to call uv. Runs to the end and never stops the step.
+            local log=logs/backup-pass-$1.log limit=$2 rc; shift 2
+            set +e
+            "$@" ansible-playbook playbooks/backup.yml --limit "$limit" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            echo "collection '$limit': ansible-playbook exit $rc"
+          }
+          collect modern '!ios' uv run --locked
+          # SHA-1-only SSH devices (IOSvL2) need paramiko 4: see the legacy-ssh group in pyproject.toml
+          ios=$(uv run --locked ansible ios --list-hosts 2>/dev/null || true)  # captured: grep -q in a pipe can SIGPIPE the writer
+          if grep -q 'hosts ([1-9]' <<< "$ios"; then
+            collect legacy ios uv run --locked --no-group modern --group legacy-ssh
+          fi
+          # PLAY RECAP, one line per device: "Cumulus01 : ok=0 changed=0 unreachable=1 failed=0 ..."
+          recap=$(awk '/^PLAY RECAP/ {r = 1; next} /^$/ {r = 0}
+            r && $2 == ":" {u = f = 0; for (i = 3; i <= NF; i++) {split($i, kv, "="); if (kv[1] == "unreachable") u = kv[2]; if (kv[1] == "failed") f = kv[2]}
+                            print $1, (u > 0 ? "unreachable" : f > 0 ? "failed" : "ok")}' logs/backup-pass-*.log)
+          unreachable= failed= collected=
+          for h in $targets; do
+            case $(awk -v h="$h" '$1 == h {print $2; exit}' <<< "$recap") in
+              ok) collected+=" $h" ;;
+              unreachable) unreachable+=" $h" ;;
+              *) failed+=" $h" ;;
+            esac
+          done
+          notcol=$(echo $unreachable $failed)
+          # STATUS in the backups: "<device> <ok|unreachable|failed> since <UTC>", one line per device. A line changes
+          # only when the device changes state, so a healthy fleet adds no commits, and "since" says how long a
+          # device has been missing even across runs that never happened.
+          now=$(date -u +%FT%TZ)
+          touch "$IAC_BACKUP_DIR/STATUS"
+          status= moves= alert= quiet=
+          for h in $targets; do
+            st=ok
+            case " $unreachable " in *" $h "*) st=unreachable ;; esac
+            case " $failed " in *" $h "*) st=failed ;; esac
+            read -r _ was _ since <<< "$(awk -v h="$h" '$1 == h' "$IAC_BACKUP_DIR/STATUS")"
+            [ "$st" = "$was" ] || { since=$now; moves+=" $h ${was:-new}->$st;"; }
+            status+="$h $st since $since"$'\n'
+            [ "$st" != ok ] || continue
+            mins=$(( ($(date -u +%s) - $(date -u -d "$since" +%s)) / 60 ))
+            if [ "$st" = failed ] || [ "$mins" -ge "$ALERT_AFTER_MIN" ]; then alert+=" $h:$st:$mins"; else quiet+=" $h:$st:$mins"; fi
+          done
+          printf '%s' "$status" > "$IAC_BACKUP_DIR/STATUS"
+          outage=
+          nall=$(wc -w <<< "$targets") nmiss=$(wc -w <<< "$unreachable")
+          [ "$nmiss" -lt 2 ] || [ $((nmiss * 100)) -lt $((nall * OUTAGE_PCT)) ] || outage="$nmiss/$nall"
+          git -C "$IAC_BACKUP_DIR" add -A
+          changed=$(git -C "$IAC_BACKUP_DIR" diff --cached --name-only | grep -vx STATUS | tr '\n' ' ' || true)
+          if git -C "$IAC_BACKUP_DIR" diff --cached --quiet; then echo "no collected device changed since the last collection"; else
+            git -C "$IAC_BACKUP_DIR" commit -q -m "drift-check:${changed:+ changed on ${changed% }}${notcol:+ (not collected: $notcol)}${moves:+ status:${moves%;}}"
+            GIT_SSH_COMMAND="$BACKUPS_SSH" git -C "$IAC_BACKUP_DIR" push -q origin main
+            echo "committed:${changed:+ changed on ${changed% }}${moves:+ status:${moves%;}}"
+          fi
+          echo "collected:${collected:- none}"
+          for h in $unreachable; do note "UNREACHABLE: $h - backup not refreshed, left out of the checks below"; done
+          for h in $failed; do note "COLLECTION FAILED: $h - not reported as collected (see its fatal line above), backup not refreshed"; done
+          # No match is the normal case. Steps run with pipefail, so a failing grep would fail the step.
+          { grep -hoE 'HOST KEY NOT TRUSTED: [A-Za-z0-9_.-]+ \([^)]*\) presented a key' logs/backup-pass-*.log 2>/dev/null || true; } | sort -u | while read -r l; do note "$l that is not in inventory/known_hosts."; done
+          skip=; for h in $notcol; do skip+=":!$h"; done
+          {
+            echo "unreachable=$(echo $unreachable)"
+            echo "failed=$(echo $failed)"
+            echo "limit=all$skip"
+            echo "alert=$(echo $alert)"
+            echo "quiet=$(echo $quiet)"
+            echo "outage=$outage"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Compare with the model, and classify
+        id: classify
+        working-directory: model
+        env:
+          LIMIT: ${{ steps.collect.outputs.limit }}
+          NOT_COLLECTED: ${{ steps.collect.outputs.unreachable }} ${{ steps.collect.outputs.failed }}
+        run: |
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          # A device not collected in this run is not compared: its file is an old snapshot, and comparing it would
+          # report the past as the present. Every verdict names it, and CONVERGED is never written without it.
+          all=$(uv run --locked ansible eos,nxos,cumulus --list-hosts)
+          all=$(awk '/^ *hosts \([0-9]+\):$/ {f=1; next} f {print $1}' <<< "$all")
+          test -n "$all" || { note "no devices in the inventory"; exit 1; }
+          hosts= skipped=
+          for h in $all; do case " $NOT_COLLECTED " in *" $h "*) skipped+=" $h" ;; *) hosts+=" $h" ;; esac; done
+          skipped=${skipped# }
+          if [ -z "$hosts" ]; then
+            note "NOT CLASSIFIED: no device in the drift check was collected ($skipped)."
+            exit 0
+          fi
+          uv run --locked ansible-playbook playbooks/diff.yml --limit "$LIMIT" >/dev/null
+          # One summary per compared device, or the step fails. No summary must never read as green.
+          counts=$(python3 -c 'import json,sys
+          m=e=0
+          for h in sys.argv[1:]:
+              d=json.load(open("remediation/%s.json" % h)); m+=int(d["missing"]); e+=int(d["extra"])
+          print(m, e)' $hosts)
+          read missing extra <<< "$counts"
+          model=$(git rev-parse HEAD)
+          # The last model all devices were verified against. Before the first CONVERGED file, fall back to DEPLOYED.
+          verified=$(sed -n 's/^model //p' "$IAC_BACKUP_DIR/CONVERGED" 2>/dev/null || true)
+          [ -n "$verified" ] || verified=$(sed -n 's/^model //p' "$IAC_BACKUP_DIR/DEPLOYED" 2>/dev/null || true)
+          for f in remediation/*.cfg; do if [ -s "$f" ]; then echo "== $(basename "$f" .cfg)"; cat "$f"; fi; done
+          [ -z "$skipped" ] || note "Compared:$hosts. NOT COMPARED (not collected, old snapshot): $skipped."
+          if [ "$missing" = 0 ] && [ "$extra" = 0 ]; then
+            echo "green=true" >> "$GITHUB_OUTPUT"
+            if [ -n "$skipped" ]; then
+              note "GREEN ON COLLECTED DEVICES ONLY: owned lines match model ${model:0:7} on$hosts."
+              note "CONVERGED is not updated: $skipped could not be checked."
+              exit 0
+            fi
+            note "GREEN: owned lines match model ${model:0:7} on all devices"
+            if [ "$model" != "$verified" ]; then
+              printf 'model %s\nverified %s\nrun %s/%s/actions/runs/%s\n' "$model" "$(date -u +%FT%TZ)" "${{ github.server_url }}" "${{ github.repository }}" "${{ github.run_id }}" > "$IAC_BACKUP_DIR/CONVERGED"
+              git -C "$IAC_BACKUP_DIR" add CONVERGED
+              git -C "$IAC_BACKUP_DIR" commit -q -m "verified ${model:0:7} (drift-check, all devices)"
+              GIT_SSH_COMMAND="$BACKUPS_SSH" git -C "$IAC_BACKUP_DIR" push -q origin main
+              echo "recorded: CONVERGED is now ${model:0:7}"
+            fi
+            exit 0
+          fi
+          if [ "$model" != "$verified" ]; then
+            note "PENDING DEPLOYMENT: model main ${model:0:7} differs from the last verified model (${verified:-none recorded yet})."
+            note "Difference: missing=$missing extra=$extra. Not an incident - deploy when ready."
+            exit 0
+          fi
+          note "DRIFT: devices differ from model ${verified:0:7}, which they were last verified against: missing=$missing extra=$extra."
+          note "Someone changed a device outside the pipeline. The backups commit above shows what changed."
+          exit 1
+
+      # Only when the config matches the model: a port that is not yet deployed would fail here for the wrong reason.
+      # Only on the collected devices: one that could not be reached would fail here for the wrong reason too.
+      - name: Verify port state (read-only)
+        if: steps.classify.outputs.green == 'true'
+        working-directory: model
+        env:
+          LIMIT: ${{ steps.collect.outputs.limit }}
+        run: |
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          uv run --locked ansible-playbook playbooks/verify_state.yml --limit "$LIMIT" || {
+            note "STATE FAILURE: the config matches the model, but a port is not in the state the model says. See the problem lines above."
+            exit 1
+          }
+
+      # Last, and even after DRIFT: a device that was not collected has its own word, never DRIFT.
+      # Red for a failed task, a device missing for ALERT_AFTER_MIN or longer, or a fleet-wide outage.
+      # A device missing for less than that is reported and the run stays green: one blip is not an alert.
+      - name: Devices not collected
+        if: always() && (steps.collect.outputs.unreachable != '' || steps.collect.outputs.failed != '')
+        env:
+          ALERT: ${{ steps.collect.outputs.alert }}
+          QUIET: ${{ steps.collect.outputs.quiet }}
+          OUTAGE: ${{ steps.collect.outputs.outage }}
+        run: |
+          note() { printf '%s\n' "$*" | tee -a "$IAC_REPORT"; }  # print, and keep for the alert mail
+          [ -n "$OUTAGE" ] || for x in $QUIET; do IFS=: read -r h st mins <<< "$x"
+            note "not alerting yet: $h $st for ${mins} min (alert at $ALERT_AFTER_MIN min, see STATUS in the backups)"; done
+          [ -n "$ALERT$OUTAGE" ] || exit 0
+          [ -z "$OUTAGE" ] || note "COLLECTION OUTAGE: $OUTAGE devices not collected - check the runner, the jump host and the management network first."
+          for x in $ALERT; do IFS=: read -r h st mins <<< "$x"
+            case $st in
+              unreachable) note "UNREACHABLE: $h for $mins min" ;;
+              *) note "COLLECTION FAILED: $h (a task failed: see the collect step)" ;;
+            esac
+          done
+          note "Not collected devices keep their last collected config and were left out of the drift and state checks."
+          exit 1
+
+      # Last, only when the run is red: mail the verdicts of this run. Green runs send nothing, and so does a
+      # device missing for less than ALERT_AFTER_MIN (drift), which is reported but not an alert.
+      - name: Alert mail (red runs only)
+        if: failure()
+        run: |
+          report=$(cat "$IAC_REPORT" 2>/dev/null || true)
+          [ -n "$report" ] || report="No verdict was recorded: a step failed before it could say why. See the run."
+          # The subject is the most important problem of the run, not just the first line printed.
+          subject=
+          for p in '^HOST KEY NOT TRUSTED' '^COLLECTION OUTAGE' '^DRIFT:' '^STATE FAILURE' '^UNREACHABLE: [^ ]+ for ' \
+                   '^COLLECTION FAILED: [^ ]+ \(a task' '^NetBox returned' '^ROLLBACK REFUSED' '^DEPLOY REFUSED' '^REFUSED' \
+                   '^apply did not succeed' '^UNREACHABLE' '^COLLECTION FAILED' '^no devices'; do
+            subject=$(grep -m1 -E "$p" <<< "$report" || true); [ -z "$subject" ] || break
+          done
+          [ -n "$subject" ] || subject=$(head -1 <<< "$report")
+          run="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          {
+            printf 'From: %s\nTo: %s\nSubject: [iac] %s RED: %s\nContent-Type: text/plain; charset=utf-8\n\n' \
+              "$ALERT_FROM" "$ALERT_TO" "${{ github.workflow }}" "${subject:0:150}"
+            printf '%s\n\nRun: %s\n' "$report" "$run"
+          } > alert.eml
+          if curl -sS --max-time 20 --url "$ALERT_SMTP" --mail-from "$ALERT_FROM" --mail-rcpt "$ALERT_TO" -T alert.eml; then
+            echo "alert mail sent to $ALERT_TO: $subject"
+          else
+            echo "WARNING: the alert mail could not be sent via $ALERT_SMTP - the run is red anyway"
+          fi

@@ -1,0 +1,7 @@
+ntp_servers:
+  - 192.0.2.1
+  - 192.0.2.2
+ntp_server_options: ""
+vlans: {}
+access_ports: {}
+fabric: {}

@@ -1,0 +1,77 @@
+name: test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# Everything here runs offline: fake switches, a local backups repo, throwaway keys. No device, no secret.
+jobs:
+  model:
+    name: model (lint, unit, snapshots, end-to-end against a fake EOS switch)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: repos/iac-model
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Toolchain (locked)
+        run: uv sync --locked
+
+      # The starter repo holds placeholders that scripts/50-repos.sh fills at install time from config.env.
+      - name: Fill the site placeholders with example values
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          subs = {"__NTP_SERVERS_YAML__\n": "  - 192.0.2.1\n  - 192.0.2.2\n", "__NTP_SERVER_OPTIONS__": "",
+                  "__DEVICE_USER__": "iac-pipeline", "__EOS_MGMT_VRF__": "MGMT"}
+          for f in Path("inventory/group_vars").rglob("*.yml"):
+              t = f.read_text()
+              for k, v in subs.items():
+                  t = t.replace(k, v)
+              f.write_text(t)
+          PY
+          ! grep -rn '__[A-Z_]*__' inventory/group_vars
+
+      - name: Syntax check every playbook
+        run: mkdir -p logs && for p in playbooks/*.yml; do uv run --locked ansible-playbook "$p" --syntax-check || exit 1; done
+
+      - name: Lint
+        run: uv run --locked ansible-lint playbooks/
+
+      # tests/check_inventory.py is not run here: it checks the live NetBox inventory and the encrypted
+      # device secret, which only an installed pipeline has. Its Gitea CI (.gitea/workflows/ci.yml) runs it.
+
+      - name: Filter unit tests
+        run: uv run --locked python -m unittest discover -s tests -v
+
+      - name: Offline end-to-end (model against fixture snapshots)
+        run: uv run --locked python tests/check_snapshots.py
+
+      - name: Effective config
+        run: uv run --locked tests/check_config.sh
+
+      - name: End-to-end against a fake EOS switch (push, guard, rejected line, revert, failed save, host key)
+        run: uv run --locked tests/check_eos_e2e.sh
+
+  workflows:
+    name: deploy workflows (drift, deploy, rollback scenarios)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: repos/iac-deploy
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+
+      - name: Git identity for the test's local backups repo
+        run: git config --global user.name test && git config --global user.email test@example.invalid
+
+      - name: Toolchain (locked)
+        run: uv sync --locked
+
+      - name: The drift, deploy and rollback scenarios
+        run: uv run --locked tests/run_all.sh

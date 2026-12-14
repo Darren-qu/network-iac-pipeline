@@ -1,0 +1,40 @@
+- name: Verify access-port state (read-only, sends no configuration)
+  hosts: eos,nxos,cumulus
+  gather_facts: false
+  vars:
+    state_commands:
+      eos:
+        status: "show interfaces {{ access_port.key }} status | json"
+        stp: "show spanning-tree interface {{ access_port.key }} detail | json"
+        mac: "show mac address-table interface {{ access_port.key }} | json"
+      nxos:
+        status: "show interface {{ access_port.key }} status | json"
+        stp: "show spanning-tree interface {{ access_port.key }} detail | json"
+        mac: "show mac address-table interface {{ access_port.key }} | json"
+      cumulus:
+        link: "nv show interface {{ access_port.key }} link -o json"
+        stp: "nv show interface {{ access_port.key }} bridge domain br_default stp -o json"
+        mac: "nv show bridge domain br_default mac-table -o json"
+  tasks:
+    - name: Refuse to run without the vault key
+      ansible.builtin.assert:
+        that: lookup('env', 'ANSIBLE_VAULT_PASSWORD_FILE') | length > 0
+        fail_msg: "This playbook logs in to devices. Set ANSIBLE_VAULT_PASSWORD_FILE (runner and key holder only)."
+
+    - name: Device host key (before any login)
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../tasks/host_key_check.yml"
+
+    - name: Load device credentials (only playbooks that log in do this)
+      ansible.builtin.include_vars:
+        file: "{{ playbook_dir }}/../secrets/{{ platform }}.yml"
+
+    - name: Read and check each access port
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../tasks/port_state.yml"
+      loop: "{{ access_ports | dict2items }}"
+      loop_control:
+        loop_var: access_port
+        label: "{{ inventory_hostname }} {{ access_port.key }}"
+
+    - name: Read and check the fabric
+      ansible.builtin.include_tasks: "{{ playbook_dir }}/../tasks/fabric_state.yml"
+      when: fabric | length > 0
